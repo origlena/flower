@@ -1,0 +1,6 @@
+{
+  "name": "PetalPost",
+  "description": "Craft custom botanical flower bouquets, tuck in a handwritten note, and schedule digital gift deliveries for exact dates and times.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
