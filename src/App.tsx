@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useEffect, useState } from 'react';
 import { FlowerGuideView } from './components/FlowerGuideView';
 import { ScheduledGiftsView } from './components/ScheduledGiftsView';
 import { GiftRevealView } from './components/reveal/GiftRevealView';
@@ -24,6 +24,12 @@ import {
   getDefaultFutureSchedule,
   removeFlowerStemByUid,
 } from './utils/bouquetLogic';
+import {
+  decodeBouquetFromToken,
+  encodeBouquetToToken,
+  readLocalBouquets,
+  writeLocalBouquets,
+} from './utils/giftStorage';
 
 type AppMode = 'builder' | 'scheduled' | 'guide' | 'reveal';
 
@@ -74,8 +80,8 @@ export default function App() {
   const [schedule, setSchedule] = useState<DeliverySchedule>(() => createInitialSchedule());
 
   // Persistence & Reveal State
-  const [bouquets, setBouquets] = useState<BouquetGift[]>([]);
-  const [loadingList, setLoadingList] = useState<boolean>(true);
+  const [bouquets, setBouquets] = useState<BouquetGift[]>(() => readLocalBouquets());
+  const [loadingList] = useState<boolean>(false);
   const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [confirmedBouquet, setConfirmedBouquet] = useState<BouquetGift | null>(null);
@@ -83,63 +89,46 @@ export default function App() {
   const [allowSenderPreview, setAllowSenderPreview] = useState<boolean>(true);
   const [revealError, setRevealError] = useState<string | null>(null);
 
-  const fetchBouquets = useCallback(async () => {
-    try {
-      setLoadingList(true);
-      const res = await fetch('/api/bouquets');
-      if (res.ok) {
-        const data = await res.json();
-        if (Array.isArray(data.bouquets)) {
-          setBouquets(data.bouquets);
-        }
-      }
-    } catch (err) {
-      console.error('Failed to load scheduled bouquets:', err);
-    } finally {
-      setLoadingList(false);
-    }
-  }, []);
-
-  useEffect(() => {
-    fetchBouquets();
-  }, [fetchBouquets]);
-
   useEffect(() => {
     window.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior });
   }, [mode, step]);
 
-  // Check URL ?gift=<id> on initial load
+  // Check URL ?gift=<id> or stateless ?b=<token> on initial load
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
     const giftId = params.get('gift');
-    if (!giftId) return;
+    const token = params.get('b');
+    if (!giftId && !token) return;
 
-    const loadGift = async () => {
-      try {
-        const res = await fetch(`/api/bouquets/${encodeURIComponent(giftId)}`);
-        if (!res.ok) {
-          setRevealError('We could not find that bouquet link. It may have been removed.');
-          setMode('reveal');
-          return;
-        }
-        const data = await res.json();
-        if (data.bouquet) {
-          setActiveReveal(data.bouquet);
-          setAllowSenderPreview(true);
-          setMode('reveal');
-        }
-      } catch {
-        setRevealError('Unable to load this bouquet right now.');
+    if (token) {
+      const decoded = decodeBouquetFromToken(token);
+      if (decoded) {
+        setActiveReveal(decoded);
+        setAllowSenderPreview(true);
         setMode('reveal');
+        return;
       }
-    };
-    loadGift();
+    }
+
+    if (giftId) {
+      const localMatch = readLocalBouquets().find((b) => b.id === giftId);
+      if (localMatch) {
+        setActiveReveal(localMatch);
+        setAllowSenderPreview(true);
+        setMode('reveal');
+        return;
+      }
+    }
+
+    setRevealError('We could not find that bouquet link. It may have been removed.');
+    setMode('reveal');
   }, []);
 
   const clearGiftUrlParam = () => {
     const url = new URL(window.location.href);
-    if (url.searchParams.has('gift')) {
+    if (url.searchParams.has('gift') || url.searchParams.has('b')) {
       url.searchParams.delete('gift');
+      url.searchParams.delete('b');
       window.history.replaceState({}, '', url.pathname + url.search);
     }
   };
@@ -181,39 +170,31 @@ export default function App() {
     setIsSubmitting(true);
     setSubmitError(null);
     try {
+      const nowIso = new Date().toISOString();
       const scheduledAtIso =
         schedule.mode === 'scheduled'
-          ? combineDateAndTimeToIso(schedule.scheduledDate, schedule.scheduledTime) ??
-            new Date().toISOString()
-          : new Date().toISOString();
+          ? combineDateAndTimeToIso(schedule.scheduledDate, schedule.scheduledTime) ?? nowIso
+          : nowIso;
 
-      const res = await fetch('/api/bouquets', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          stems,
-          greenery,
-          wrap,
-          shuffleSeed,
-          arrangementStyle,
-          note,
-          delivery: schedule,
-          scheduledAtIso,
-        }),
-      });
-
-      const data = await res.json();
-      if (!res.ok) {
-        setSubmitError(data.error || 'Could not save your bouquet gift.');
-        return;
-      }
-
-      const saved: BouquetGift = data.bouquet;
+      const saved: BouquetGift = {
+        id: `pp-${Math.random().toString(36).slice(2, 10)}`,
+        stems,
+        greenery,
+        wrap,
+        shuffleSeed,
+        arrangementStyle,
+        note,
+        delivery: schedule,
+        scheduledAtIso,
+        createdAtIso: nowIso,
+      };
       setConfirmedBouquet(saved);
-      setBouquets((prev) => [saved, ...prev]);
+      setBouquets((prev) => {
+        const next = [saved, ...prev];
+        writeLocalBouquets(next);
+        return next;
+      });
       setStep('confirmed');
-    } catch {
-      setSubmitError('Network error while saving your bouquet. Please try again.');
     } finally {
       setIsSubmitting(false);
     }
@@ -226,16 +207,16 @@ export default function App() {
     setMode('reveal');
     const url = new URL(window.location.href);
     url.searchParams.set('gift', bouquet.id);
+    url.searchParams.set('b', encodeBouquetToToken(bouquet));
     window.history.pushState({}, '', url.pathname + url.search);
   };
 
   const handleDeleteBouquet = async (id: string) => {
-    const res = await fetch(`/api/bouquets/${encodeURIComponent(id)}`, {
-      method: 'DELETE',
+    setBouquets((prev) => {
+      const next = prev.filter((b) => b.id !== id);
+      writeLocalBouquets(next);
+      return next;
     });
-    if (res.ok) {
-      setBouquets((prev) => prev.filter((b) => b.id !== id));
-    }
   };
 
   const handleRescheduleBouquet = async (
@@ -247,17 +228,24 @@ export default function App() {
       scheduledAtIso: string;
     }
   ) => {
-    const res = await fetch(`/api/bouquets/${encodeURIComponent(id)}/schedule`, {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
+    setBouquets((prev) => {
+      const next = prev.map((b) =>
+        b.id === id
+          ? {
+              ...b,
+              delivery: {
+                ...b.delivery,
+                mode: payload.mode,
+                scheduledDate: payload.scheduledDate,
+                scheduledTime: payload.scheduledTime,
+              },
+              scheduledAtIso: payload.scheduledAtIso,
+            }
+          : b
+      );
+      writeLocalBouquets(next);
+      return next;
     });
-    if (res.ok) {
-      const data = await res.json();
-      if (data.bouquet) {
-        setBouquets((prev) => prev.map((b) => (b.id === id ? data.bouquet : b)));
-      }
-    }
   };
 
   const stepIndex = STEP_LABELS.findIndex((s) => s.id === step);
