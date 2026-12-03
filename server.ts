@@ -1,12 +1,83 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import express from 'express';
-import { createServer as createViteServer } from 'vite';
-import type { BouquetGift } from './src/types/bouquet';
 
-const DATA_DIR = path.resolve(process.cwd(), '.data');
-const DATA_FILE = path.join(DATA_DIR, 'bouquets.json');
+type FlowerId =
+  | 'rose'
+  | 'peony'
+  | 'sunflower'
+  | 'tulip'
+  | 'daisy'
+  | 'ranunculus'
+  | 'dahlia'
+  | 'hibiscus'
+  | 'lotus'
+  | 'orchid'
+  | 'poppy'
+  | 'anemone';
+
+type GreeneryId = 'classic' | 'eucalyptus' | 'fern' | 'olive';
+type WrapId = 'kraft' | 'blush' | 'sage' | 'charcoal';
+
+interface BouquetStem {
+  uid: string;
+  flowerId: FlowerId;
+}
+
+interface BouquetNote {
+  recipientName: string;
+  message: string;
+  senderName: string;
+  isAnonymous: boolean;
+}
+
+interface DeliverySchedule {
+  mode: 'now' | 'scheduled';
+  scheduledDate: string;
+  scheduledTime: string;
+  recipientEmail: string;
+  timezone: string;
+}
+
+interface BouquetGift {
+  id: string;
+  stems: BouquetStem[];
+  greenery: GreeneryId;
+  wrap: WrapId;
+  shuffleSeed: number;
+  arrangementStyle: 'classic-dome' | 'wild-garden' | 'cascade';
+  note: BouquetNote;
+  delivery: DeliverySchedule;
+  scheduledAtIso: string;
+  createdAtIso: string;
+}
+
+const VALID_FLOWERS = new Set<string>([
+  'rose',
+  'peony',
+  'sunflower',
+  'tulip',
+  'daisy',
+  'ranunculus',
+  'dahlia',
+  'hibiscus',
+  'lotus',
+  'orchid',
+  'poppy',
+  'anemone',
+]);
+
+const VALID_GREENERIES = new Set<string>(['classic', 'eucalyptus', 'fern', 'olive']);
+const VALID_WRAPS = new Set<string>(['kraft', 'blush', 'sage', 'charcoal']);
+const VALID_STYLES = new Set<string>(['classic-dome', 'wild-garden', 'cascade']);
+
+const PRIMARY_DATA_FILE = path.resolve(process.cwd(), '.data', 'bouquets.json');
+const FALLBACK_DATA_FILE = path.join(os.tmpdir(), 'petalpost-bouquets.json');
+
+let memoryStore: BouquetGift[] | null = null;
+let activeDataFile = PRIMARY_DATA_FILE;
 
 function buildSeedBouquets(): BouquetGift[] {
   const now = Date.now();
@@ -82,28 +153,52 @@ function buildSeedBouquets(): BouquetGift[] {
   ];
 }
 
-function loadBouquets(): BouquetGift[] {
+function tryWriteFile(filePath: string, data: BouquetGift[]): boolean {
   try {
-    if (!fs.existsSync(DATA_FILE)) {
-      fs.mkdirSync(DATA_DIR, { recursive: true });
-      const seeded = buildSeedBouquets();
-      fs.writeFileSync(DATA_FILE, JSON.stringify(seeded, null, 2), 'utf8');
-      return seeded;
-    }
-    const raw = fs.readFileSync(DATA_FILE, 'utf8');
-    const parsed = JSON.parse(raw);
-    if (Array.isArray(parsed)) {
-      return parsed as BouquetGift[];
-    }
-  } catch (err) {
-    console.error('Failed to read bouquets store:', err);
+    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    fs.writeFileSync(filePath, JSON.stringify(data, null, 2), 'utf8');
+    return true;
+  } catch {
+    return false;
   }
-  return buildSeedBouquets();
+}
+
+function loadBouquets(): BouquetGift[] {
+  if (memoryStore) return memoryStore;
+
+  for (const candidate of [PRIMARY_DATA_FILE, FALLBACK_DATA_FILE]) {
+    try {
+      if (fs.existsSync(candidate)) {
+        const raw = fs.readFileSync(candidate, 'utf8');
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) {
+          activeDataFile = candidate;
+          memoryStore = parsed as BouquetGift[];
+          return memoryStore;
+        }
+      }
+    } catch {
+      // Fall through to next candidate or seed store
+    }
+  }
+
+  const seeded = buildSeedBouquets();
+  if (tryWriteFile(PRIMARY_DATA_FILE, seeded)) {
+    activeDataFile = PRIMARY_DATA_FILE;
+  } else if (tryWriteFile(FALLBACK_DATA_FILE, seeded)) {
+    activeDataFile = FALLBACK_DATA_FILE;
+  }
+  memoryStore = seeded;
+  return memoryStore;
 }
 
 function saveBouquets(list: BouquetGift[]): void {
-  fs.mkdirSync(DATA_DIR, { recursive: true });
-  fs.writeFileSync(DATA_FILE, JSON.stringify(list, null, 2), 'utf8');
+  memoryStore = list;
+  if (!tryWriteFile(activeDataFile, list)) {
+    if (activeDataFile !== FALLBACK_DATA_FILE && tryWriteFile(FALLBACK_DATA_FILE, list)) {
+      activeDataFile = FALLBACK_DATA_FILE;
+    }
+  }
 }
 
 async function startServer() {
@@ -115,7 +210,7 @@ async function startServer() {
   });
 
   app.get('/api/bouquets', (_req, res) => {
-    const bouquets = loadBouquets().sort(
+    const bouquets = [...loadBouquets()].sort(
       (a, b) => new Date(b.createdAtIso).getTime() - new Date(a.createdAtIso).getTime()
     );
     res.json({ bouquets });
@@ -133,9 +228,22 @@ async function startServer() {
 
   app.post('/api/bouquets', (req, res) => {
     const body = req.body ?? {};
-    const stems = Array.isArray(body.stems) ? body.stems : [];
+    const rawStems: unknown[] = Array.isArray(body.stems) ? body.stems : [];
+    const stems: BouquetStem[] = rawStems
+      .filter(
+        (s: unknown): s is { uid?: string; flowerId: string } =>
+          typeof s === 'object' &&
+          s !== null &&
+          typeof (s as { flowerId?: unknown }).flowerId === 'string' &&
+          VALID_FLOWERS.has((s as { flowerId: string }).flowerId)
+      )
+      .map((s: { uid?: string; flowerId: string }, idx: number) => ({
+        uid: typeof s.uid === 'string' && s.uid.trim() ? s.uid.slice(0, 64) : `stem-${idx}`,
+        flowerId: s.flowerId as FlowerId,
+      }));
+
     if (stems.length < 6 || stems.length > 10) {
-      res.status(400).json({ error: 'A bouquet must contain between 6 and 10 flowers.' });
+      res.status(400).json({ error: 'A bouquet must contain between 6 and 10 valid flowers.' });
       return;
     }
     if (!body.note?.recipientName?.trim() || !body.note?.message?.trim()) {
@@ -144,34 +252,46 @@ async function startServer() {
     }
 
     const nowIso = new Date().toISOString();
-    const mode = body.delivery?.mode === 'scheduled' ? 'scheduled' : 'now';
+    const mode: 'now' | 'scheduled' = body.delivery?.mode === 'scheduled' ? 'scheduled' : 'now';
     const scheduledAtIso =
-      mode === 'scheduled' && typeof body.scheduledAtIso === 'string' && !Number.isNaN(new Date(body.scheduledAtIso).getTime())
+      mode === 'scheduled' &&
+      typeof body.scheduledAtIso === 'string' &&
+      !Number.isNaN(new Date(body.scheduledAtIso).getTime())
         ? body.scheduledAtIso
         : nowIso;
 
+    const greenery: GreeneryId = VALID_GREENERIES.has(body.greenery) ? body.greenery : 'classic';
+    const wrap: WrapId = VALID_WRAPS.has(body.wrap) ? body.wrap : 'kraft';
+    const arrangementStyle: BouquetGift['arrangementStyle'] = VALID_STYLES.has(
+      body.arrangementStyle
+    )
+      ? body.arrangementStyle
+      : 'classic-dome';
+
     const newBouquet: BouquetGift = {
       id: `pp-${crypto.randomBytes(4).toString('hex')}`,
-      stems: stems.map((s: { uid?: string; flowerId: string }, idx: number) => ({
-        uid: typeof s.uid === 'string' ? s.uid : `stem-${idx}`,
-        flowerId: s.flowerId as BouquetGift['stems'][number]['flowerId'],
-      })),
-      greenery: body.greenery ?? 'classic',
-      wrap: body.wrap ?? 'kraft',
-      shuffleSeed: typeof body.shuffleSeed === 'number' ? body.shuffleSeed : 1,
-      arrangementStyle: body.arrangementStyle ?? 'classic-dome',
+      stems,
+      greenery,
+      wrap,
+      shuffleSeed:
+        typeof body.shuffleSeed === 'number' && Number.isFinite(body.shuffleSeed)
+          ? Math.floor(body.shuffleSeed)
+          : 1,
+      arrangementStyle,
       note: {
         recipientName: String(body.note.recipientName).trim().slice(0, 60),
         message: String(body.note.message).trim().slice(0, 280),
-        senderName: body.note.isAnonymous ? '' : String(body.note.senderName ?? '').trim().slice(0, 60),
+        senderName: body.note.isAnonymous
+          ? ''
+          : String(body.note.senderName ?? '').trim().slice(0, 60),
         isAnonymous: Boolean(body.note.isAnonymous),
       },
       delivery: {
         mode,
-        scheduledDate: String(body.delivery?.scheduledDate ?? ''),
-        scheduledTime: String(body.delivery?.scheduledTime ?? ''),
-        recipientEmail: String(body.delivery?.recipientEmail ?? '').trim(),
-        timezone: String(body.delivery?.timezone ?? 'Local Time'),
+        scheduledDate: String(body.delivery?.scheduledDate ?? '').slice(0, 20),
+        scheduledTime: String(body.delivery?.scheduledTime ?? '').slice(0, 10),
+        recipientEmail: String(body.delivery?.recipientEmail ?? '').trim().slice(0, 120),
+        timezone: String(body.delivery?.timezone ?? 'Local Time').slice(0, 64),
       },
       scheduledAtIso,
       createdAtIso: nowIso,
@@ -183,7 +303,7 @@ async function startServer() {
   });
 
   app.patch('/api/bouquets/:id/schedule', (req, res) => {
-    const bouquets = loadBouquets();
+    const bouquets = [...loadBouquets()];
     const idx = bouquets.findIndex((b) => b.id === req.params.id);
     if (idx === -1) {
       res.status(404).json({ error: 'Bouquet gift not found.' });
@@ -207,8 +327,8 @@ async function startServer() {
       delivery: {
         ...bouquets[idx].delivery,
         mode: mode === 'now' ? 'now' : 'scheduled',
-        scheduledDate: mode === 'now' ? '' : String(scheduledDate ?? ''),
-        scheduledTime: mode === 'now' ? '' : String(scheduledTime ?? ''),
+        scheduledDate: mode === 'now' ? '' : String(scheduledDate ?? '').slice(0, 20),
+        scheduledTime: mode === 'now' ? '' : String(scheduledTime ?? '').slice(0, 10),
       },
       scheduledAtIso: targetIso,
     };
@@ -228,13 +348,18 @@ async function startServer() {
     res.json({ deleted: true });
   });
 
+  app.use('/api/*', (_req, res) => {
+    res.status(404).json({ error: 'API route not found.' });
+  });
+
   if (process.env.NODE_ENV === 'production') {
     const distPath = path.resolve(process.cwd(), 'dist');
-    app.use(express.static(distPath));
+    app.use(express.static(distPath, { maxAge: '1h' }));
     app.get('*', (_req, res) => {
       res.sendFile(path.join(distPath, 'index.html'));
     });
   } else {
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',
@@ -242,10 +367,13 @@ async function startServer() {
     app.use(vite.middlewares);
   }
 
-  const PORT = 3000;
+  const PORT = Number(process.env.PORT) || 3000;
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`PetalPost server listening on http://localhost:${PORT}`);
   });
 }
 
-startServer();
+startServer().catch((err) => {
+  console.error('Failed to start PetalPost server:', err);
+  process.exit(1);
+});

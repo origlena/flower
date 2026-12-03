@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { FlowerGuideView } from './components/FlowerGuideView';
 import { ScheduledGiftsView } from './components/ScheduledGiftsView';
 import { GiftRevealView } from './components/reveal/GiftRevealView';
